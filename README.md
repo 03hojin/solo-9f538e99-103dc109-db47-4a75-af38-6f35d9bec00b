@@ -14,6 +14,12 @@
 三者通过共享卷上的 SQLite（WAL 模式）协作：`control` 表存权威端行为，
 `cache` 表存解析器缓存（**绝对时间戳**），`query_log`/`auth_log` 表供网页展示。
 
+启动时三进程各自先完成 SQLite 初始化再开始服务：初始化用共享卷上的锁文件
+串行化、失败自动重试，并校验四张表与默认配置齐全——空数据卷上并发启动不会再
+因 `database is locked` 退出；初始化被中断后，用同一个卷重启会自动补齐缺失的
+表和默认配置。初始化不触碰已有数据：沿用已有卷时设置、日志、缓存全部保留，
+缓存到期时间照旧（绝对 epoch，重启不重新计时）。
+
 ## 运行
 
 ```bash
@@ -21,6 +27,10 @@ docker compose up --build
 # 网页:  http://localhost:8000
 # 查询:  dig @127.0.0.1 -p 5353 service.example A
 ```
+
+三个服务无启动依赖，可独立拉起：权威端停着时 `docker compose up resolver`
+也能单独启动解析器，照常按缓存期限应答；解析器不可用时网页照常打开，
+查询区提示「解析器未就绪」，恢复后同一页即可发起真实 UDP 查询。
 
 无 Docker 的本地运行（等价三进程）：
 
@@ -31,7 +41,7 @@ DB_PATH=/tmp/dns/app.db RESOLVER_PORT=15353 AUTH_PORT=15354 python -m app.resolv
 DB_PATH=/tmp/dns/app.db RESOLVER_PORT=15353 WEB_PORT=8000 python -m app.web &
 ```
 
-自测（自动拉起三进程，跑全部关键交错，约 95 秒）：
+自测（自动拉起三进程，跑全部关键交错，约 2 分钟）：
 
 ```bash
 python tests/selftest.py
@@ -51,9 +61,13 @@ python tests/selftest.py
 
 网页可切换权威端行为：`a`（可改 IP）/ `nxdomain` / `delay`（延迟应答，默认 3s，
 大于上游超时，用于演练迟到应答）/ `timeout`（不应答，模拟权威端失联）。
-网页"发起查询"经解析器发真实 DNS 查询，展示实际答复（rcode、应答、TTL）
-与来源（`upstream` / `cache-fresh` / `cache-stale` / `none`，由解析器在
-additional 段 TXT `_src.<域名>` 中带回），并展示双方日志。
+网页"发起查询"经解析器发真实 DNS 查询，展示实际答复（rcode、应答、TTL，
+**包括 SERVFAIL**）与来源（`upstream` / `cache-fresh` / `cache-stale` / `none`，
+由解析器在 additional 段 TXT `_src.<域名>` 中带回），并展示双方日志。
+
+解析器另响应就绪探针 `_ready.<域名>`：立即应答、**不读缓存、不写查询日志**。
+网页据此实时显示解析器是否就绪；点击「查询 A 记录」时若解析器还不能接收
+UDP 请求，页面直接提示未就绪，不会空等超时。
 
 固定域名默认 `service.example`（`FIXED_DOMAIN` 可改）。解析器只服务该域名，
 其余名称 REFUSED，非 A 查询返回 NODATA。
@@ -65,6 +79,6 @@ app/common.py       配置 + SQLite 状态面
 app/auth_server.py  可控权威端（dnslib 编解码，线程并发）
 app/resolver.py     缓存/serve-stale 解析器
 app/web.py          FastAPI 操作网页
-tests/selftest.py   端到端自测（A–F 六组场景）
+tests/selftest.py   端到端自测（A–J 十组场景）
 Dockerfile / docker-compose.yml / requirements.txt
 ```

@@ -5,6 +5,13 @@ name: dns-duty
 #   auth     -- local authoritative endpoint for the fixed domain (UDP 5354)
 #   resolver -- caching/serve-stale UDP resolver (UDP 5353, published)
 #   web      -- FastAPI operations console (HTTP 8000, published)
+#
+# Startup initialisation of the shared SQLite database is serialised with a
+# lock file on the volume and retried until complete, so the three services
+# may race on an empty volume and each may also be started on its own
+# (e.g. `docker compose up resolver` while the authoritative endpoint stays
+# down -- the resolver keeps answering from its cache deadlines, and the web
+# console reports the resolver as "not ready" until it can receive UDP).
 
 services:
   auth:
@@ -34,8 +41,6 @@ services:
       - "5353:5353/udp"
     volumes:
       - dnsdata:/data
-    depends_on:
-      - auth
     restart: unless-stopped
 
   web:
@@ -51,9 +56,6 @@ services:
       - "8000:8000"
     volumes:
       - dnsdata:/data
-    depends_on:
-      - resolver
-      - auth
     restart: unless-stopped
 
 volumes:

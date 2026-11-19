@@ -19,6 +19,11 @@ Behaviour (all timings from app.common, defaults are the spec values):
 The resolver reports where each answer came from in an additional-section TXT
 record (_src.<domain> TXT "source=upstream|cache-fresh|cache-stale|none ...")
 and logs every query to the query_log table for the web console.
+
+It also answers a readiness probe (_ready.<domain>) immediately and without
+any side effects -- no cache access, no query_log entry -- so the web console
+can tell "resolver not ready" apart from a slow/failing upstream, and can
+start the resolver standalone while the authoritative endpoint is down.
 """
 from __future__ import annotations
 
@@ -170,6 +175,12 @@ def handle_packet(data: bytes, addr, sock: socket.socket) -> None:
         query = DNSRecord.parse(data)
         qname = str(query.q.qname)
         qtype = QTYPE[query.q.qtype]
+        if _same_name(query.q.qname, common.PROBE_NAME):
+            # Readiness probe: answer immediately and stay side-effect free --
+            # no cache access, no query_log entry.
+            rep = _reply(query, RCODE.NOERROR, [], "probe", "ready")
+            sock.sendto(rep.pack(), addr)
+            return
         if not _same_name(query.q.qname, common.FQDN):
             rep = _reply(query, RCODE.REFUSED, [], "none", "out-of-scope")
             source, detail = "none", "out-of-scope"

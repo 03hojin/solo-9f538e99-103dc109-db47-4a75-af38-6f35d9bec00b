@@ -11,8 +11,12 @@ the key interleavings:
   D. a late (delayed) old answer cannot resurrect anything
   E. resolver restart does not extend the old A's validity
   F. web console smoke test (page, mode switch, query, state)
+  G. cold start on an empty volume: concurrent init, no "database is locked"
+  H. readiness probe is side-effect free; web reports not-ready / recovery
+  I. resolver serves standalone while auth is down; web shows SERVFAIL
+  J. restart preserves settings/logs/cache; interrupted init is completed
 
-Exits non-zero if any check fails.  Runtime: ~95s.
+Exits non-zero if any check fails.  Runtime: ~2 minutes.
 """
 from __future__ import annotations
 
@@ -100,6 +104,14 @@ def get_cache() -> dict | None:
     return dict(row) if row else None
 
 
+def get_control() -> dict | None:
+    conn = sqlite3.connect(DB, timeout=15)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM control WHERE id = 1").fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
 def auth_actions() -> list[tuple]:
     conn = sqlite3.connect(DB, timeout=15)
     rows = conn.execute(
@@ -167,6 +179,43 @@ def wait_web_ready(timeout: float = 25) -> bool:
     return False
 
 
+def count_rows(table: str) -> int:
+    assert table in ("query_log", "auth_log")
+    conn = sqlite3.connect(DB, timeout=15)
+    n = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    conn.close()
+    return n
+
+
+def web_state() -> dict:
+    with urllib.request.urlopen(
+        f"http://127.0.0.1:{WEB_PORT}/api/state", timeout=10
+    ) as r:
+        return json.load(r)
+
+
+def web_query() -> dict:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{WEB_PORT}/api/query", method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def wait_ready_flag(want: bool, timeout: float = 25) -> bool:
+    """Wait until /api/state reports resolver_ready == want (probe-based,
+    so unlike wait_resolver_ready it has no cache/log side effects)."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            if web_state().get("resolver_ready") is want:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return False
+
+
 # --------------------------------------------------------------------------
 # scenario
 # --------------------------------------------------------------------------
@@ -179,6 +228,19 @@ def main() -> int:
         if not (wait_resolver_ready() and wait_web_ready()):
             print("  [FAIL] services did not come up")
             return 1
+
+        # -- G. cold start on an empty volume --------------------------------
+        print("G. 空卷冷启动：并发初始化无 database is locked", flush=True)
+        alive = all(procs[n].poll() is None for n in ("auth", "resolver", "web"))
+        check("G1 三进程并发初始化后全部存活", alive)
+        logs = ""
+        for n in ("auth", "resolver", "web"):
+            with open(os.path.join(TMP, f"{n}.log"), "rb") as f:
+                logs += f.read().decode(errors="replace")
+        check("G2 启动日志无 database is locked / Traceback",
+              "database is locked" not in logs and "Traceback" not in logs)
+        ctl = get_control_mode()
+        check("G3 默认配置已写入", ctl == "a", f"mode={ctl}")
 
         # -- A. basic fetch / fresh cache / refresh --------------------------
         print("A. 基本应答与新鲜缓存", flush=True)
@@ -331,6 +393,112 @@ def main() -> int:
             check("F5 非法模式被拒绝", False)
         except urllib.error.HTTPError as e:
             check("F5 非法模式被拒绝", e.code == 400)
+
+        # -- H. probe is side-effect free; not-ready / recovery --------------
+        print("H. 就绪探针无副作用；网页未就绪提示与恢复", flush=True)
+        set_mode("a", "192.0.2.70")
+        clear_cache()  # deterministic cache state: the next query must re-fetch
+        n0 = count_rows("query_log")
+        rc, ans, src = dns_query()
+        assert rc == 0 and src == "upstream", f"setup failed: {rc} {src}"
+        # the resolver logs a query right after answering it; wait for the
+        # row to land so the probe must not change the count afterwards
+        for _ in range(50):
+            if count_rows("query_log") >= n0 + 1:
+                break
+            time.sleep(0.1)
+        ql_before = count_rows("query_log")
+        cache_before = get_cache()
+        st = web_state()
+        check("H1 运行中的解析器报告就绪", st["resolver_ready"] is True)
+        web_state()  # probes the resolver again via the state endpoint
+        check("H2 就绪检查不写查询日志",
+              count_rows("query_log") == ql_before,
+              f"{ql_before} -> {count_rows('query_log')}")
+        check("H3 就绪检查不改缓存", get_cache() == cache_before)
+        stop("resolver")
+        check("H4 解析器停止后变为未就绪", wait_ready_flag(False, 15))
+        res = web_query()
+        check("H5 网页直接提示未就绪",
+              res.get("ok") is False and res.get("not_ready") is True,
+              f"res={res}")
+        start("resolver", "app.resolver")
+        check("H6 解析器恢复后重新就绪", wait_ready_flag(True, 25))
+        res = web_query()
+        check("H7 恢复后同一接口发起真实 UDP 查询",
+              res.get("ok") and res["rcode"] == "NOERROR"
+              and res["answers"] and res["answers"][0]["data"] == "192.0.2.70",
+              f"res={res.get('rcode')} ans={res.get('answers')}")
+
+        # -- I. resolver standalone while auth is down; web shows SERVFAIL ---
+        print("I. 权威端停止：解析器独立按期限应答，网页显示 SERVFAIL", flush=True)
+        set_mode("a", "192.0.2.80")
+        clear_cache()  # deterministic cache state: the next query must re-fetch
+        rc, ans, src = dns_query()
+        assert rc == 0 and src == "upstream", f"setup failed: {rc} {src}"
+        cache = get_cache()
+        fresh_until, stale_until = cache["fresh_until"], cache["stale_until"]
+        stop("auth")
+        stop("resolver")
+        start("resolver", "app.resolver")  # standalone: auth stays down
+        check("I1 权威端停止时解析器可独立启动并就绪", wait_ready_flag(True, 25))
+        sleep_until(fresh_until + 0.5)
+        res = web_query()
+        check("I2 过期后按缓存期限给旧 A(stale)",
+              res.get("ok") and res["rcode"] == "NOERROR"
+              and res["source"] == "cache-stale"
+              and res["answers"] and res["answers"][0]["data"] == "192.0.2.80",
+              f"res={res.get('rcode')} src={res.get('source')}"
+              f" ans={res.get('answers')}")
+        sleep_until(stale_until + 1)
+        res = web_query()
+        check("I3 超过期限网页如实显示 SERVFAIL",
+              res.get("ok") and res["rcode"] == "SERVFAIL"
+              and res["answers"] == [],
+              f"res={res.get('rcode')} ans={res.get('answers')}")
+
+        # -- J. restart preserves state; interrupted init is completed -------
+        print("J. 重启保留设置/日志/缓存；中断的初始化可补齐", flush=True)
+        set_mode("delay", "192.0.2.99", 4.5)
+        cache_before = get_cache()
+        ql_before, al_before = count_rows("query_log"), count_rows("auth_log")
+        for n in ("auth", "resolver", "web"):
+            stop(n)
+        start("auth", "app.auth_server")
+        start("resolver", "app.resolver")
+        start("web", "app.web")
+        assert wait_web_ready() and wait_ready_flag(True, 25), \
+            "services did not come back"
+        ctl = get_control()
+        check("J1 重启后设置保留",
+              ctl["mode"] == "delay" and ctl["ip"] == "192.0.2.99"
+              and ctl["delay_seconds"] == 4.5, f"control={ctl}")
+        check("J2 重启后缓存与到期时间照旧", get_cache() == cache_before)
+        check("J3 重启后日志保留",
+              count_rows("query_log") >= ql_before
+              and count_rows("auth_log") >= al_before,
+              f"query_log {ql_before}->{count_rows('query_log')}"
+              f" auth_log {al_before}->{count_rows('auth_log')}")
+        for n in ("auth", "resolver", "web"):
+            stop(n)
+        conn = sqlite3.connect(DB, timeout=15)  # simulate interrupted init
+        conn.execute("DELETE FROM control WHERE id = 1")
+        conn.execute("DROP TABLE IF EXISTS auth_log")
+        conn.commit()
+        conn.close()
+        start("web", "app.web")
+        assert wait_web_ready(), "web did not come back"
+        ctl = get_control()
+        check("J4 中断的初始化补齐默认配置",
+              ctl is not None and ctl["mode"] == "a"
+              and ctl["ip"] == "192.0.2.10" and ctl["delay_seconds"] == 3.0,
+              f"control={ctl}")
+        conn = sqlite3.connect(DB, timeout=15)
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        conn.close()
+        check("J5 中断的初始化补齐缺失的表", "auth_log" in tables,
+              f"tables={sorted(tables)}")
     finally:
         for name in list(procs):
             stop(name)

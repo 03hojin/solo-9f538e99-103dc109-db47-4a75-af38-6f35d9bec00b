@@ -11,10 +11,19 @@ SQLite database in WAL mode:
   query_log -- every client query the resolver answered, with its source.
   auth_log  -- every query the authoritative endpoint saw, with the action it
                took (answered / nxdomain / dropped / delayed).
+
+Startup initialisation is serialised across the three processes with a lock
+file on the shared volume and retried until the schema and the default
+control row are verified present, so a cold start on an empty volume can no
+longer abort with "database is locked", and a restart after an interrupted
+init simply completes whatever is missing.  Initialisation never touches
+existing rows: settings, logs and cache survive a reused volume unchanged.
 """
 from __future__ import annotations
 
+import fcntl
 import os
+import random
 import sqlite3
 import time
 
@@ -38,6 +47,14 @@ WEB_PORT = int(os.environ.get("WEB_PORT", "8000"))
 
 DEFAULT_IP = os.environ.get("DEFAULT_IP", "192.0.2.10")
 DEFAULT_DELAY = float(os.environ.get("DEFAULT_DELAY", "3.0"))
+
+# Readiness probe: the resolver answers this name immediately without
+# touching the cache or writing the query log.
+PROBE_NAME = "_ready." + FQDN
+
+# Startup init budget: how long a process keeps retrying a locked or
+# half-initialised database before giving up.
+INIT_TIMEOUT = float(os.environ.get("DB_INIT_TIMEOUT", "60"))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS control (
@@ -71,26 +88,88 @@ CREATE TABLE IF NOT EXISTS auth_log (
 
 _LOG_TABLES = ("query_log", "auth_log")
 
+_REQUIRED_TABLES = ("control", "cache", "query_log", "auth_log")
+
+_INIT_LOCK_PATH = DB_PATH + ".init.lock"
+
 
 def _connect() -> sqlite3.Connection:
+    # No journal_mode pragma here: switching to WAL needs an exclusive lock,
+    # so it is done exactly once inside the serialised init.  The mode is
+    # persistent in the database header; every later connection inherits it.
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=15000")
     return conn
 
 
-def init_db() -> None:
-    directory = os.path.dirname(DB_PATH)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
+def _init_once() -> None:
+    """Create the schema and seed the default control row.
+
+    Idempotent and non-destructive: existing settings, logs and cache rows
+    are left untouched, so rerunning after an interrupted init completes
+    whatever is missing without resetting anything already configured.
+    """
     with _connect() as c:
+        c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
         c.execute(
             "INSERT OR IGNORE INTO control(id, mode, ip, delay_seconds, updated_at)"
             " VALUES (1, 'a', ?, ?, ?)",
             (DEFAULT_IP, DEFAULT_DELAY, time.time()),
         )
+
+
+def _verify_initialized() -> None:
+    """Raise OperationalError unless the schema and default config exist."""
+    with _connect() as c:
+        tables = {
+            r[0]
+            for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        missing = [t for t in _REQUIRED_TABLES if t not in tables]
+        if missing:
+            raise sqlite3.OperationalError(f"missing tables: {missing}")
+        row = c.execute("SELECT 1 FROM control WHERE id = 1").fetchone()
+        if row is None:
+            raise sqlite3.OperationalError("default control row missing")
+
+
+def init_db() -> None:
+    """Bring the shared SQLite state plane up, then return.
+
+    Serialised across the three processes with a lock file on the shared
+    volume and retried until the deadline, so a cold start on an empty
+    volume can no longer fail with "database is locked", and a restart
+    after an interrupted init completes whatever is missing.  A process
+    must call this and only start serving after it returns.
+    """
+    directory = os.path.dirname(DB_PATH)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    deadline = time.monotonic() + INIT_TIMEOUT
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            with open(_INIT_LOCK_PATH, "a") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    _init_once()
+                finally:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            _verify_initialized()
+            if attempt > 1:
+                print(f"[db] initialised after {attempt} attempts", flush=True)
+            return
+        except (sqlite3.OperationalError, OSError) as exc:
+            if time.monotonic() >= deadline:
+                raise
+            print(f"[db] init attempt {attempt} failed ({exc}); retrying",
+                  flush=True)
+            time.sleep(min(0.5, 0.05 * attempt) + random.uniform(0, 0.1))
 
 
 # --------------------------------------------------------------------------

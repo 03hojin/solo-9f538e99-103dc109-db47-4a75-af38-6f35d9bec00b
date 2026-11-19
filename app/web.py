@@ -4,9 +4,15 @@ Serves a single-page console that can
   * switch the authoritative endpoint's behaviour for the fixed domain
     (A record / NXDOMAIN / delayed A / timeout),
   * fire a real DNS query at the resolver and show the actual reply together
-    with where it came from (upstream / cache-fresh / cache-stale / none),
+    with where it came from (upstream / cache-fresh / cache-stale / none) --
+    including SERVFAIL; if the resolver cannot receive UDP requests at all,
+    the page says "not ready" immediately instead of waiting on a timeout,
   * show the resolver cache state (with live countdowns) and the query logs
     of both the resolver and the authoritative endpoint.
+
+Resolver readiness is checked with the resolver's side-effect-free probe
+name (_ready.<domain>): it never touches the cache and never writes the
+query log, so the console may poll it freely.
 """
 from __future__ import annotations
 
@@ -70,6 +76,7 @@ PAGE = """<!doctype html>
 
 <section>
   <h2>2. 发起查询（经解析器）</h2>
+  <p><span id="rready"></span></p>
   <button onclick="doQuery()">查询 A 记录</button>
   <span id="qmsg"></span>
   <div id="qresult"></div>
@@ -115,6 +122,9 @@ async function refresh() {
     document.getElementById('params').textContent =
       `成功答复 TTL=${s.params.fresh_ttl}s · 过期后旧 A 最多沿用 ${s.params.stale_window}s` +
       ` · 上游超时 ${s.params.upstream_timeout}s`;
+    document.getElementById('rready').innerHTML = s.resolver_ready
+      ? '<span class="pill ok">解析器：就绪</span>'
+      : '<span class="pill bad">解析器：未就绪（无法接收 UDP 请求）</span>';
     const c = s.control;
     if (c) {
       document.getElementById('curmode').textContent =
@@ -161,6 +171,13 @@ async function doQuery() {
   const r = await (await fetch('/api/query', {method: 'POST'})).json();
   document.getElementById('qmsg').textContent = '';
   const el = document.getElementById('qresult');
+  if (r.not_ready) {
+    el.innerHTML = '<b class="bad">解析器未就绪</b>：暂时无法接收 UDP 请求，' +
+      '请待解析器恢复后在同一页重试。';
+    document.getElementById('qraw').style.display = 'none';
+    refresh();
+    return;
+  }
   if (!r.ok) { el.innerHTML = '<b class="bad">查询失败：' + r.error + '</b>'; return; }
   const ans = r.answers.length
     ? r.answers.map(a => `${a.type} ${a.data} <span class="muted">TTL=${a.ttl}s</span>`).join('，')
@@ -188,6 +205,22 @@ class ModeIn(BaseModel):
     delay_seconds: float | None = None
 
 
+def resolver_ready(timeout: float = 1.0) -> bool:
+    """Probe the resolver's readiness name over UDP.
+
+    The probe is answered by the resolver without touching the cache or
+    writing the query log, so this may be polled freely.  Any transport
+    failure (no listener, unresolvable host, lost reply) means not ready.
+    """
+    q = DNSRecord.question(common.PROBE_NAME, "A")
+    try:
+        data = q.send(common.RESOLVER_HOST, common.RESOLVER_PORT, timeout=timeout)
+        rep = DNSRecord.parse(data)
+        return rep.header.id == q.header.id and rep.header.rcode == RCODE.NOERROR
+    except Exception:  # noqa: BLE001 - any failure means "not ready"
+        return False
+
+
 @app.get("/", response_class=HTMLResponse)
 def index() -> str:
     return PAGE
@@ -205,6 +238,7 @@ def state() -> dict:
         },
         "control": common.get_control(),
         "cache": common.get_cache(),
+        "resolver_ready": resolver_ready(),
         "resolver_log": common.recent("query_log"),
         "auth_log": common.recent("auth_log"),
     }
@@ -230,7 +264,19 @@ def set_mode(m: ModeIn):
 
 @app.post("/api/query")
 def do_query() -> dict:
-    """Fire a real A query at the resolver and report the actual reply."""
+    """Fire a real A query at the resolver and report the actual reply.
+
+    A short readiness probe runs first: if the resolver cannot receive UDP
+    requests, the caller is told immediately ("not_ready") instead of
+    waiting out the full query timeout.  Otherwise the resolver's actual
+    reply is reported verbatim, including SERVFAIL.
+    """
+    if not resolver_ready():
+        return {
+            "ok": False,
+            "not_ready": True,
+            "error": "解析器未就绪：无法接收 UDP 请求，请稍后重试",
+        }
     query = DNSRecord.question(common.FQDN, "A")
     t0 = time.time()
     try:
